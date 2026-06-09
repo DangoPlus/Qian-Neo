@@ -1,0 +1,118 @@
+{
+  "policy": {
+    "usage": "design-reference-only",
+    "bundledInApp": false,
+    "localOnlyIgnoredFolders": ["packages", "screenshots", "extracted"],
+    "note": "Downloaded packages and extracted assets are not committed or shipped unless licensing is separately verified."
+  },
+  "sources": [
+    {
+      "title": "默认界面简介",
+      "url": "https://www.ttplayer.co/5.9.5/help.php?t=12",
+      "archiveUrl": "https://web.archive.org/web/*/https://www.ttplayer.co/5.9.5/help.php?t=12",
+      "type": "official-help",
+      "accessStatus": "direct-and-cdx-timeout-from-local-shell",
+      "observation": "Default TTPlayer UI is composed of main control, lyrics, playlist, and equalizer windows."
+    },
+    {
+      "title": "5.9.5 精美皮肤",
+      "url": "https://www.ttplayer.co/5.9.5/skin.php",
+      "archiveUrl": "https://web.archive.org/web/*/https://www.ttplayer.co/5.9.5/skin.php",
+      "type": "official-skin-list",
+      "accessStatus": "direct-and-cdx-timeout-from-local-shell",
+      "observation": "Lists classic skins including 炫紫神话, XPower3.0_深渊版, WinXP_Silver, MetalQ V1.1, Future 1.5版, AREI酷炫LCD多彩版, and 清心系列3.0."
+    },
+    {
+      "title": "4.6.8 皮肤下载",
+      "url": "https://www.ttplayer.co/4.6.8/skin4.html",
+      "archiveUrl": "https://web.archive.org/web/*/https://www.ttplayer.co/4.6.8/skin4.html",
+      "type": "official-legacy-skin-list",
+      "accessStatus": "direct-and-cdx-timeout-from-local-shell",
+      "observation": "Legacy list includes Wood TTPlayer and WinXP_Silver."
+    },
+    {
+      "title": "如何使用皮肤",
+      "url": "https://www.ttplayer.co/5.9.5/opus.php?id=23",
+      "archiveUrl": "https://web.archive.org/web/*/https://www.ttplayer.co/5.9.5/opus.php?id=23",
+      "type": "official-help",
+      "accessStatus": "pending-wayback",
+      "observation": "Skin files use .skn, .zip, or .rar and are dragged into the main control window or copied into the skin folder."
+    },
+    {
+      "title": "皮肤制作教程 PDF",
+      "url": "https://www.ttplayer.co/5.9.5/upload/helpdocimage/mix/ttplayer_skinhelp.pdf",
+      "archiveUrl": "https://web.archive.org/web/*/https://www.ttplayer.co/5.9.5/upload/helpdocimage/mix/ttplayer_skinhelp.pdf",
+      "type": "official-authoring-guide",
+      "accessStatus": "pending-wayback",
+      "observation": "Skin structure is bitmap resources plus XML coordinates for windows, buttons, and controls."
+    }
+  ],
+  "skins": [
+    {
+      "name": "炫紫神话",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "purple-black metallic shell, small LCD, cool cyan highlight"
+    },
+    {
+      "name": "XPower3.0_深渊版",
+      "author": "frankieyuan",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "dark high-contrast glossy skin with compact controls"
+    },
+    {
+      "name": "WinXP_Silver",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "silver-blue XP-era bevels and dense controls"
+    },
+    {
+      "name": "Wood TTPlayer",
+      "sourceUrl": "https://www.ttplayer.co/4.6.8/skin4.html",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "brown wood texture, warm chrome, dark LCD"
+    },
+    {
+      "name": "MetalQ V1.1",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "metal shell, narrow title strips, hard bevel edges"
+    },
+    {
+      "name": "Future 1.5版",
+      "author": "Karshen",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "futuristic blue/metal player with segmented controls"
+    },
+    {
+      "name": "AREI酷炫LCD多彩版",
+      "author": "Arei",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "LCD-forward display and bright equalizer colors"
+    },
+    {
+      "name": "清心系列3.0",
+      "author": "frankieyuan",
+      "sourceUrl": "https://www.ttplayer.co/5.9.5/skin.php",
+      "sourceStatus": "listed",
+      "downloadStatus": "pending-network",
+      "visualTarget": "light clean classic skin with compact TTPlayer layout"
+    }
+  ],
+  "implementationObservations": [
+    "Default app should open four separate windows instead of one large renderer grid.",
+    "Main control window is the state owner and exposes buttons to toggle playlist, lyrics, and equalizer windows.",
+    "Panel windows receive snapshots and send commands; they do not own playback state.",
+    "Windows should have hard 1px bevel borders, small title bars, fixed-density controls, and close/toggle affordances."
+  ]
+}
