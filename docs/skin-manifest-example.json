@@ -1,0 +1,54 @@
+{
+  "manifestVersion": 1,
+  "id": "future-blue",
+  "name": "Future Blue Neo",
+  "sourceName": "Future 1.5 inspired",
+  "baseSkin": "xp-silver",
+  "cssClass": "skin-xp-silver",
+  "accent": "#3f8cff",
+  "legalStatus": "licensed-assets-required",
+  "visualTarget": "futuristic blue metal shell with compact TTPlayer geometry",
+  "assets": [
+    {
+      "source": "assets/main-shell.png",
+      "target": "main-shell.png",
+      "role": "background"
+    },
+    {
+      "source": "assets/playlist-sprites.png",
+      "target": "playlist-sprites.png",
+      "role": "sprite"
+    }
+  ],
+  "windows": {
+    "main": {
+      "width": 365,
+      "height": 252,
+      "minWidth": 340,
+      "minHeight": 224
+    },
+    "playlist": {
+      "width": 430,
+      "height": 520,
+      "minWidth": 390,
+      "minHeight": 330
+    },
+    "lyrics": {
+      "width": 365,
+      "height": 270,
+      "minWidth": 340,
+      "minHeight": 210
+    },
+    "equalizer": {
+      "width": 365,
+      "height": 225,
+      "minWidth": 330,
+      "minHeight": 185
+    }
+  },
+  "density": {
+    "titlebarHeight": 22,
+    "trackRowHeight": 21,
+    "lyricLineHeight": 18
+  }
+}
