@@ -139,6 +139,11 @@ export type ConversionQueueItem = {
   format: ConversionFormat
   outputPath: string
   status: ConversionQueueItemStatus
+  progress?: number
+  processedSeconds?: number
+  etaSeconds?: number
+  speed?: string
+  bitrate?: string
   error?: string
 }
 
@@ -153,6 +158,9 @@ export type ConversionQueueSnapshot = {
   failed: number
   currentIndex: number
   items: ConversionQueueItem[]
+  progress?: number
+  etaSeconds?: number
+  speed?: string
   startedAt?: number
   finishedAt?: number
   error?: string
@@ -250,6 +258,7 @@ export type PanelWindowSnapshot = {
 }
 
 export type QianAppState = {
+  schemaVersion?: number
   tracks: AudioTrack[]
   activeTrackId: string | null
   skin: SkinId
@@ -346,12 +355,20 @@ export type ClassicWindowBounds = {
   isMaximized?: boolean
 }
 
+export type ClassicLayoutDisplay = {
+  id?: number
+  label?: string
+  scaleFactor?: number
+  workArea?: ClassicWindowBounds
+}
+
 export type ClassicLayoutPreset = {
   id: string
   name: string
   createdAt: number
   updatedAt: number
   skinId: SkinId
+  display?: ClassicLayoutDisplay
   bounds: Record<ClassicWindowRole, ClassicWindowBounds>
 }
 

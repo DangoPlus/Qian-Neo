@@ -61,9 +61,11 @@ import type {
   SkinImportResult,
   SkinManifest
 } from '../../shared/types'
+import { DEFAULT_CONVERSION_NAMING_TEMPLATE, DEFAULT_ENCODER_PRESET_BY_FORMAT } from '../../shared/conversion'
 import { SKINS } from './skins'
 
 const STORAGE_KEY = 'qian-neo-state-v1'
+const APP_STATE_SCHEMA_VERSION = 2
 const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 const ANALYZER_BAND_COUNT = 16
 const PANEL_KINDS: PanelWindowKind[] = ['playlist', 'lyrics', 'equalizer']
@@ -113,13 +115,6 @@ const LYRIC_DISPLAY_PRESETS: LyricDisplayPreset[] = [
 ]
 const MIN_LYRIC_FONT_SCALE = 0.85
 const MAX_LYRIC_FONT_SCALE = 1.45
-const DEFAULT_CONVERSION_NAMING_TEMPLATE = '{artist} - {title}'
-const DEFAULT_ENCODER_PRESET_BY_FORMAT: Record<ConversionFormat, ConversionEncoderPresetId> = {
-  wav: 'wav-pcm16',
-  mp3: 'mp3-standard',
-  flac: 'flac-balanced',
-  m4a: 'm4a-standard'
-}
 const CONVERSION_ENCODER_PRESETS: Record<
   ConversionFormat,
   Array<{ id: ConversionEncoderPresetId; label: string; detail: string }>
@@ -229,20 +224,39 @@ function getConversionProgressEstimate(snapshot: ConversionQueueSnapshot | null)
   }
 
   const settled = snapshot.items.filter((item) => item.status === 'done' || item.status === 'failed' || item.status === 'canceled').length
-  const runningBoost = snapshot.status === 'running' && snapshot.currentIndex >= 0 ? 0.35 : 0
-  const ratio = Math.min(1, Math.max(0, (settled + runningBoost) / snapshot.total))
+  const runningItem = snapshot.items[snapshot.currentIndex]
+  const ratio = Math.min(
+    1,
+    Math.max(
+      0,
+      snapshot.progress ??
+        snapshot.items.reduce((total, item) => {
+          if (item.status === 'done' || item.status === 'failed' || item.status === 'canceled') {
+            return total + 1
+          }
+          return total + Math.max(0, Math.min(1, item.progress ?? 0))
+        }, 0) / snapshot.total
+    )
+  )
   const percent = Math.round(ratio * 100)
   const startedAt = snapshot.startedAt || 0
   const elapsed = startedAt ? Date.now() - startedAt : 0
   const settledForEta = Math.max(1, settled)
   const remainingItems = Math.max(0, snapshot.total - settled)
   const eta =
-    snapshot.status === 'running' && elapsed > 0 && settled > 0
-      ? (elapsed / settledForEta) * remainingItems
+    snapshot.status === 'running' && typeof snapshot.etaSeconds === 'number'
+      ? snapshot.etaSeconds * 1000
+      : snapshot.status === 'running' && typeof runningItem?.etaSeconds === 'number'
+        ? runningItem.etaSeconds * 1000
+        : snapshot.status === 'running' && elapsed > 0 && settled > 0
+          ? (elapsed / settledForEta) * remainingItems
       : 0
   const parts = [`${settled}/${snapshot.total}`, `耗时 ${formatShortDuration(elapsed)}`]
   if (eta > 0) {
     parts.push(`剩余 ${formatShortDuration(eta)}`)
+  }
+  if (snapshot.speed) {
+    parts.push(snapshot.speed)
   }
 
   return {
@@ -267,6 +281,39 @@ function formatConversionItemStatus(status: string): string {
     default:
       return '未知'
   }
+}
+
+function formatConversionItemDetail(item: {
+  progress?: number
+  processedSeconds?: number
+  etaSeconds?: number
+  speed?: string
+  bitrate?: string
+  error?: string
+  outputPath?: string
+}): string {
+  if (item.error) {
+    return item.error
+  }
+
+  const parts: string[] = []
+  if (typeof item.progress === 'number') {
+    parts.push(`${Math.round(Math.max(0, Math.min(1, item.progress)) * 100)}%`)
+  }
+  if (typeof item.processedSeconds === 'number' && item.processedSeconds > 0) {
+    parts.push(formatShortDuration(item.processedSeconds * 1000))
+  }
+  if (typeof item.etaSeconds === 'number' && item.etaSeconds > 0) {
+    parts.push(`剩余 ${formatShortDuration(item.etaSeconds * 1000)}`)
+  }
+  if (item.speed) {
+    parts.push(item.speed)
+  }
+  if (item.bitrate && item.bitrate !== 'N/A') {
+    parts.push(item.bitrate)
+  }
+
+  return parts.join(' · ') || item.outputPath || ''
 }
 
 function formatConversionEntryStatus(status: string): string {
@@ -430,6 +477,7 @@ function nextMode(mode: PlaybackMode): PlaybackMode {
 
 function loadStoredState(): QianAppState {
   const fallback: QianAppState = {
+    schemaVersion: APP_STATE_SCHEMA_VERSION,
     tracks: [],
     activeTrackId: null,
     skin: 'myth-purple',
@@ -456,7 +504,7 @@ function loadStoredState(): QianAppState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return fallback
-    return { ...fallback, ...JSON.parse(raw) }
+    return { ...fallback, ...JSON.parse(raw), schemaVersion: APP_STATE_SCHEMA_VERSION }
   } catch {
     return fallback
   }
@@ -1260,7 +1308,34 @@ function SyncedPanelWindow({ kind }: { kind: PanelWindowKind }): JSX.Element {
               onContextMenu={(event) => openPlaylistMenu(event, null)}
             >
               {snapshot.tracks.length === 0 ? (
-                <div className="empty-state">暂无曲目</div>
+                <div className="empty-state playlist-empty-state">
+                  <Music size={24} />
+                  <strong>暂无曲目</strong>
+                  <span>拖入本地音乐，或从这里开始。</span>
+                  <div className="empty-state-actions">
+                    <button
+                      className="tool-button"
+                      onClick={() => void window.qian.player.sendCommand({ command: 'open-files' })}
+                    >
+                      <Plus size={13} />
+                      <span>文件</span>
+                    </button>
+                    <button
+                      className="tool-button"
+                      onClick={() => void window.qian.player.sendCommand({ command: 'open-folder' })}
+                    >
+                      <FolderOpen size={13} />
+                      <span>目录</span>
+                    </button>
+                    <button
+                      className="tool-button"
+                      onClick={() => void window.qian.player.sendCommand({ command: 'import-playlist' })}
+                    >
+                      <ListMusic size={13} />
+                      <span>列表</span>
+                    </button>
+                  </div>
+                </div>
               ) : playlistRows.length === 0 ? (
                 <div className="empty-state">无匹配曲目</div>
               ) : (
@@ -2081,6 +2156,7 @@ export function App(): JSX.Element {
     }
 
     const state: QianAppState = {
+      schemaVersion: APP_STATE_SCHEMA_VERSION,
       tracks,
       activeTrackId: activeTrack?.id || null,
       skin,
@@ -3439,7 +3515,7 @@ export function App(): JSX.Element {
                     <div
                       className={`converter-item is-${item.status}`}
                       key={item.id}
-                      title={[item.error, item.outputPath, item.fileName].filter(Boolean).join('\n')}
+                      title={[item.error, formatConversionItemDetail(item), item.outputPath, item.fileName].filter(Boolean).join('\n')}
                     >
                       <span className="converter-item-index">{String(index + 1).padStart(2, '0')}</span>
                       <span className="converter-item-title">{item.title || item.fileName}</span>
@@ -3454,11 +3530,10 @@ export function App(): JSX.Element {
                           }
                         }}
                       >
-                        <FolderOpen size={11} />
-                      </button>
-                      {(item.error || item.outputPath) && (
-                        <small>{item.error || item.outputPath}</small>
-                      )}
+                          <FolderOpen size={11} />
+                        </button>
+                      <span className="converter-item-progress" style={{ width: `${Math.max(0, Math.min(1, item.progress ?? 0)) * 100}%` }} />
+                      <small>{formatConversionItemDetail(item)}</small>
                     </div>
                   ))
                 ) : (
@@ -3560,154 +3635,167 @@ export function App(): JSX.Element {
           </div>
 
           <div className="main-controls">
-            <button className="tool-button" title="打开文件" onClick={() => void chooseFiles()}>
-              <Plus size={15} />
-              <span>文件</span>
-            </button>
-            <button className="tool-button" title="打开目录" onClick={() => void chooseFolder()}>
-              <FolderOpen size={15} />
-              <span>目录</span>
-            </button>
-            <button className="tool-button" title="导入播放列表" onClick={() => void importPlaylist()}>
-              <ListMusic size={15} />
-              <span>导入</span>
-            </button>
-            <button className="tool-button" title="导出播放列表" onClick={() => void exportPlaylist()}>
-              <Album size={15} />
-              <span>导出</span>
-            </button>
-            <select
-              className="convert-select"
-              aria-label="convert format"
-              value={conversionFormat}
-              onChange={(event) => {
-                const nextFormat = event.target.value as ConversionFormat
-                setConversionFormat(nextFormat)
-                setConversionEncoderPresetId(DEFAULT_ENCODER_PRESET_BY_FORMAT[nextFormat])
-              }}
-            >
-              <option value="wav">WAV</option>
-              <option value="mp3">MP3</option>
-              <option value="flac">FLAC</option>
-              <option value="m4a">M4A</option>
-            </select>
-            <button
-              className="tool-button"
-              title={conversionStatus || '转换当前曲目'}
-              disabled={!activeTrack}
-              onClick={() => void convertActiveTrack()}
-            >
-              <SlidersHorizontal size={15} />
-              <span>{conversionStatus || '转换'}</span>
-            </button>
-            <button
-              className={`tool-button ${isBatchConverting ? 'is-active' : ''}`}
-              disabled={tracks.length === 0 || conversionQueue?.status === 'canceling'}
-              title={conversionQueueTitle}
-              onClick={() => void convertBatchTracks()}
-            >
-              {isBatchConverting ? <X size={15} /> : <ChevronsRight size={15} />}
-              <span>{conversionQueueLabel}</span>
-            </button>
-            <button
-              className={`icon-button ${isConverterPanelOpen ? 'is-active' : ''}`}
-              title="转换器面板"
-              onClick={() => {
-                setIsSkinInstallerOpen(false)
-                setIsConverterPanelOpen((value) => !value)
-              }}
-            >
-              <SlidersHorizontal size={13} />
-            </button>
-            <select
-              className="layout-preset-select"
-              aria-label="layout preset"
-              value={selectedLayoutPresetId}
-              onChange={(event) => setSelectedLayoutPresetId(event.target.value)}
-              title="布局预设"
-            >
-              <option value="">布局</option>
-              {layoutPresets.map((preset) => (
-                <option key={preset.id} value={preset.id}>
-                  {preset.name}
-                </option>
-              ))}
-            </select>
-            <button className="icon-button" title="导入布局预设" onClick={() => void importLayoutPresets()}>
-              <ArrowDown size={13} />
-            </button>
-            <button
-              className="icon-button"
-              title="导出布局预设"
-              disabled={!selectedLayoutPresetId}
-              onClick={() => void exportSelectedLayoutPreset()}
-            >
-              <ArrowUp size={13} />
-            </button>
-            <button className="icon-button" title="保存当前布局" onClick={() => void saveCurrentLayoutPreset()}>
-              <Plus size={13} />
-            </button>
-            <button
-              className="icon-button"
-              title="重命名布局预设"
-              disabled={!selectedLayoutPresetId}
-              onClick={() => void renameSelectedLayoutPreset()}
-            >
-              <Pencil size={13} />
-            </button>
-            <button
-              className="icon-button"
-              title="用当前窗口覆盖布局预设"
-              disabled={!selectedLayoutPresetId}
-              onClick={() => void overwriteSelectedLayoutPreset()}
-            >
-              <Repeat size={13} />
-            </button>
-            <button
-              className="icon-button"
-              title="应用布局预设"
-              disabled={!selectedLayoutPresetId}
-              onClick={() => void applySelectedLayoutPreset()}
-            >
-              <Check size={13} />
-            </button>
-            <button
-              className="icon-button danger"
-              title="删除布局预设"
-              disabled={!selectedLayoutPresetId}
-              onClick={() => void deleteSelectedLayoutPreset()}
-            >
-              <Trash2 size={13} />
-            </button>
-            <label className="compact-slider">
-              <AudioLines size={15} />
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={volume}
-                onChange={(event) => setVolume(Number(event.target.value))}
-              />
-            </label>
-            <label className="compact-slider">
-              <ChevronLeft size={14} />
-              <input
-                type="range"
-                min={-1}
-                max={1}
-                step={0.01}
-                value={balance}
-                onChange={(event) => setBalance(Number(event.target.value))}
-              />
-              <ChevronRight size={14} />
-            </label>
+            <div className="main-control-group is-library">
+              <button className="tool-button" title="打开文件" onClick={() => void chooseFiles()}>
+                <Plus size={15} />
+                <span>文件</span>
+              </button>
+              <button className="tool-button" title="打开目录" onClick={() => void chooseFolder()}>
+                <FolderOpen size={15} />
+                <span>目录</span>
+              </button>
+              <button className="tool-button" title="导入播放列表" onClick={() => void importPlaylist()}>
+                <ListMusic size={15} />
+                <span>导入</span>
+              </button>
+              <button className="tool-button" title="导出播放列表" onClick={() => void exportPlaylist()}>
+                <Album size={15} />
+                <span>导出</span>
+              </button>
+            </div>
+
+            <div className="main-control-group is-converter">
+              <select
+                className="convert-select"
+                aria-label="convert format"
+                value={conversionFormat}
+                onChange={(event) => {
+                  const nextFormat = event.target.value as ConversionFormat
+                  setConversionFormat(nextFormat)
+                  setConversionEncoderPresetId(DEFAULT_ENCODER_PRESET_BY_FORMAT[nextFormat])
+                }}
+              >
+                <option value="wav">WAV</option>
+                <option value="mp3">MP3</option>
+                <option value="flac">FLAC</option>
+                <option value="m4a">M4A</option>
+              </select>
+              <button
+                className="tool-button"
+                title={conversionStatus || '转换当前曲目'}
+                disabled={!activeTrack}
+                onClick={() => void convertActiveTrack()}
+              >
+                <SlidersHorizontal size={15} />
+                <span>{conversionStatus || '转换'}</span>
+              </button>
+              <button
+                className={`tool-button ${isBatchConverting ? 'is-active' : ''}`}
+                disabled={tracks.length === 0 || conversionQueue?.status === 'canceling'}
+                title={conversionQueueTitle}
+                onClick={() => void convertBatchTracks()}
+              >
+                {isBatchConverting ? <X size={15} /> : <ChevronsRight size={15} />}
+                <span>{conversionQueueLabel}</span>
+              </button>
+              <button
+                className={`icon-button ${isConverterPanelOpen ? 'is-active' : ''}`}
+                title="转换器面板"
+                onClick={() => {
+                  setIsSkinInstallerOpen(false)
+                  setIsConverterPanelOpen((value) => !value)
+                }}
+              >
+                <SlidersHorizontal size={13} />
+              </button>
+            </div>
+
+            <div className="main-control-group is-layout">
+              <select
+                className="layout-preset-select"
+                aria-label="layout preset"
+                value={selectedLayoutPresetId}
+                onChange={(event) => setSelectedLayoutPresetId(event.target.value)}
+                title="布局预设"
+              >
+                <option value="">布局</option>
+                {layoutPresets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <button className="icon-button" title="导入布局预设" onClick={() => void importLayoutPresets()}>
+                <ArrowDown size={13} />
+              </button>
+              <button
+                className="icon-button"
+                title="导出布局预设"
+                disabled={!selectedLayoutPresetId}
+                onClick={() => void exportSelectedLayoutPreset()}
+              >
+                <ArrowUp size={13} />
+              </button>
+              <button className="icon-button" title="保存当前布局" onClick={() => void saveCurrentLayoutPreset()}>
+                <Plus size={13} />
+              </button>
+              <button
+                className="icon-button"
+                title="重命名布局预设"
+                disabled={!selectedLayoutPresetId}
+                onClick={() => void renameSelectedLayoutPreset()}
+              >
+                <Pencil size={13} />
+              </button>
+              <button
+                className="icon-button"
+                title="用当前窗口覆盖布局预设"
+                disabled={!selectedLayoutPresetId}
+                onClick={() => void overwriteSelectedLayoutPreset()}
+              >
+                <Repeat size={13} />
+              </button>
+              <button
+                className="icon-button"
+                title="应用布局预设"
+                disabled={!selectedLayoutPresetId}
+                onClick={() => void applySelectedLayoutPreset()}
+              >
+                <Check size={13} />
+              </button>
+              <button
+                className="icon-button danger"
+                title="删除布局预设"
+                disabled={!selectedLayoutPresetId}
+                onClick={() => void deleteSelectedLayoutPreset()}
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+
+            <div className="main-control-group is-mix">
+              <label className="compact-slider">
+                <AudioLines size={15} />
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={volume}
+                  onChange={(event) => setVolume(Number(event.target.value))}
+                />
+              </label>
+              <label className="compact-slider">
+                <ChevronLeft size={14} />
+                <input
+                  type="range"
+                  min={-1}
+                  max={1}
+                  step={0.01}
+                  value={balance}
+                  onChange={(event) => setBalance(Number(event.target.value))}
+                />
+                <ChevronRight size={14} />
+              </label>
+            </div>
           </div>
 
           {selectedLayoutPreset && layoutPreviewRects.length > 0 && (
             <div
               className="layout-preview-strip"
-              title={`${selectedLayoutPreset.name} · ${new Date(selectedLayoutPreset.updatedAt).toLocaleString()}`}
+              title={`${selectedLayoutPreset.name} · ${new Date(selectedLayoutPreset.updatedAt).toLocaleString()}${
+                selectedLayoutPreset.display?.label ? ` · ${selectedLayoutPreset.display.label}` : ''
+              }`}
             >
               <div className="layout-preview-canvas" aria-hidden="true">
                 {layoutPreviewRects.map((rect) => (
@@ -3725,6 +3813,7 @@ export function App(): JSX.Element {
                 <span>
                   {new Date(selectedLayoutPreset.updatedAt).toLocaleDateString()}{' '}
                   {formatHistoryClock(selectedLayoutPreset.updatedAt)}
+                  {selectedLayoutPreset.display?.label ? ` · ${selectedLayoutPreset.display.label}` : ''}
                 </span>
               </div>
             </div>

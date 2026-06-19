@@ -20,6 +20,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { access, copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { DEFAULT_CONVERSION_NAMING_TEMPLATE, DEFAULT_ENCODER_PRESET_BY_FORMAT } from '../shared/conversion'
 import { getBuiltInSkinCssClass, getSkinManifest, isBuiltInSkinId, isSkinId, SKINS } from '../shared/skins'
 import type {
   AudioTrack,
@@ -163,13 +164,6 @@ const CLASSIC_MAX_SCALE_RATIO = 1.65
 const MAX_TRANSCODE_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 const MAX_CONVERSION_HISTORY = 20
 const MAX_LAYOUT_PRESETS = 12
-const DEFAULT_CONVERSION_NAMING_TEMPLATE = '{artist} - {title}'
-const DEFAULT_ENCODER_PRESET_BY_FORMAT: Record<ConversionFormat, ConversionEncoderPresetId> = {
-  wav: 'wav-pcm16',
-  mp3: 'mp3-standard',
-  flac: 'flac-balanced',
-  m4a: 'm4a-standard'
-}
 let conversionQueueSnapshot: ConversionQueueSnapshot = createIdleConversionQueueSnapshot()
 const WINDOW_LAYOUT_PERSIST_DEBOUNCE_MS = 250
 const DRAG_SESSION_DEBUG = process.env.DEBUG_DRAG_SESSION === '1'
@@ -607,6 +601,11 @@ function normalizeConversionQueueItem(value: unknown): ConversionQueueItem | nul
     format: value.format,
     outputPath: typeof value.outputPath === 'string' ? value.outputPath : '',
     status: value.status,
+    progress: Number.isFinite(Number(value.progress)) ? Math.max(0, Math.min(1, Number(value.progress))) : undefined,
+    processedSeconds: Number.isFinite(Number(value.processedSeconds)) ? Math.max(0, Number(value.processedSeconds)) : undefined,
+    etaSeconds: Number.isFinite(Number(value.etaSeconds)) ? Math.max(0, Number(value.etaSeconds)) : undefined,
+    speed: typeof value.speed === 'string' ? value.speed : undefined,
+    bitrate: typeof value.bitrate === 'string' ? value.bitrate : undefined,
     error: typeof value.error === 'string' ? value.error : undefined
   }
 }
@@ -756,6 +755,63 @@ function broadcastConversionQueueSnapshot(): void {
   BrowserWindow.getAllWindows().forEach((window) => {
     window.webContents.send('converter:batch-update', snapshot)
   })
+}
+
+let lastConversionProgressBroadcastAt = 0
+
+function refreshConversionAggregateProgress(): void {
+  if (conversionQueueSnapshot.total <= 0) {
+    conversionQueueSnapshot = {
+      ...conversionQueueSnapshot,
+      progress: undefined,
+      etaSeconds: undefined,
+      speed: undefined
+    }
+    return
+  }
+
+  const runningItem = conversionQueueSnapshot.items[conversionQueueSnapshot.currentIndex]
+  const settledProgress = conversionQueueSnapshot.items.reduce((total, item) => {
+    if (item.status === 'done' || item.status === 'failed' || item.status === 'canceled') {
+      return total + 1
+    }
+    return total + clampRatio(item.progress ?? 0)
+  }, 0)
+
+  conversionQueueSnapshot = {
+    ...conversionQueueSnapshot,
+    progress: clampRatio(settledProgress / conversionQueueSnapshot.total),
+    etaSeconds: runningItem?.etaSeconds,
+    speed: runningItem?.speed
+  }
+}
+
+function broadcastConversionQueueProgress(force = false): void {
+  const now = Date.now()
+  if (!force && now - lastConversionProgressBroadcastAt < 250) {
+    return
+  }
+
+  lastConversionProgressBroadcastAt = now
+  refreshConversionAggregateProgress()
+  broadcastConversionQueueSnapshot()
+}
+
+function updateConversionQueueItemProgress(index: number, progress: ConversionProgressUpdate): void {
+  const item = conversionQueueSnapshot.items[index]
+  if (!item || item.status !== 'running') {
+    return
+  }
+
+  conversionQueueSnapshot.items[index] = {
+    ...item,
+    progress: progress.progress ?? item.progress,
+    processedSeconds: progress.processedSeconds ?? item.processedSeconds,
+    etaSeconds: progress.etaSeconds,
+    speed: progress.speed ?? item.speed,
+    bitrate: progress.bitrate ?? item.bitrate
+  }
+  broadcastConversionQueueProgress()
 }
 
 async function doesPathExist(filePath: string): Promise<boolean> {
@@ -912,12 +968,138 @@ function getTrackPlaybackPath(track: AudioTrack): string {
   return track.playbackPath || track.path.split('#', 1)[0]
 }
 
+type ConversionProgressUpdate = {
+  progress?: number
+  processedSeconds?: number
+  etaSeconds?: number
+  speed?: string
+  bitrate?: string
+}
+
+function clampRatio(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0
+  }
+
+  return Math.max(0, Math.min(1, value))
+}
+
+function getTrackConversionDuration(track: AudioTrack): number {
+  if (Number.isFinite(track.duration) && track.duration > 0) {
+    return track.duration
+  }
+
+  if (
+    Number.isFinite(track.cueStart) &&
+    Number.isFinite(track.cueEnd) &&
+    typeof track.cueStart === 'number' &&
+    typeof track.cueEnd === 'number' &&
+    track.cueEnd > track.cueStart
+  ) {
+    return track.cueEnd - track.cueStart
+  }
+
+  return 0
+}
+
+function parseFfmpegClock(value: string): number | null {
+  const match = value.trim().match(/^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/)
+  if (!match) {
+    return null
+  }
+
+  const hours = Number(match[1])
+  const minutes = Number(match[2])
+  const seconds = Number(match[3])
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+    return null
+  }
+
+  return hours * 3600 + minutes * 60 + seconds
+}
+
+function parseFfmpegProgressSeconds(progress: Record<string, string>): number | null {
+  const micros = Number(progress.out_time_us ?? progress.out_time_ms)
+  if (Number.isFinite(micros) && micros > 0) {
+    return micros / 1_000_000
+  }
+
+  const seconds = parseFfmpegClock(progress.out_time ?? '')
+  return seconds !== null && seconds >= 0 ? seconds : null
+}
+
+function parseFfmpegSpeedMultiplier(value: string | undefined): number | null {
+  if (!value) {
+    return null
+  }
+
+  const speed = Number(value.replace(/x$/i, '').trim())
+  return Number.isFinite(speed) && speed > 0 ? speed : null
+}
+
+function createFfmpegProgressParser(
+  track: AudioTrack,
+  onProgress?: (progress: ConversionProgressUpdate) => void
+): (chunk: Buffer) => void {
+  const duration = getTrackConversionDuration(track)
+  const progress: Record<string, string> = {}
+  let buffer = ''
+
+  const emit = () => {
+    if (!onProgress) {
+      return
+    }
+
+    const processedSeconds = parseFfmpegProgressSeconds(progress)
+    const speed = progress.speed
+    const speedMultiplier = parseFfmpegSpeedMultiplier(speed)
+    const ratio = duration > 0 && processedSeconds !== null ? clampRatio(processedSeconds / duration) : undefined
+    const remainingSeconds =
+      duration > 0 && processedSeconds !== null ? Math.max(0, duration - processedSeconds) : undefined
+
+    onProgress({
+      progress: ratio,
+      processedSeconds: processedSeconds ?? undefined,
+      etaSeconds:
+        remainingSeconds !== undefined && speedMultiplier ? Math.max(0, remainingSeconds / speedMultiplier) : undefined,
+      speed,
+      bitrate: progress.bitrate
+    })
+  }
+
+  return (chunk: Buffer) => {
+    buffer += chunk.toString('utf8')
+    const lines = buffer.split(/\r?\n/)
+    buffer = lines.pop() || ''
+
+    for (const line of lines) {
+      const match = line.match(/^([a-z_]+)=(.*)$/i)
+      if (!match) {
+        continue
+      }
+
+      progress[match[1]] = match[2]
+      if (
+        match[1] === 'out_time' ||
+        match[1] === 'out_time_ms' ||
+        match[1] === 'out_time_us' ||
+        match[1] === 'speed' ||
+        match[1] === 'bitrate' ||
+        match[1] === 'progress'
+      ) {
+        emit()
+      }
+    }
+  }
+}
+
 async function convertTrackWithFfmpeg(
   track: AudioTrack,
   format: ConversionFormat,
   outputPath: string,
   encoderPresetId?: ConversionEncoderPresetId,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  onProgress?: (progress: ConversionProgressUpdate) => void
 ): Promise<void> {
   const inputPath = getTrackPlaybackPath(track)
   await access(inputPath)
@@ -931,7 +1113,7 @@ async function convertTrackWithFfmpeg(
   }
 
   const preset = getConversionPreset(format, encoderPresetId)
-  const args = ['-y', '-nostdin', '-hide_banner', '-loglevel', 'error']
+  const args = ['-y', '-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:2', '-nostats']
   if (track.cueStart && track.cueStart > 0) {
     args.push('-ss', String(track.cueStart))
   }
@@ -944,6 +1126,7 @@ async function convertTrackWithFfmpeg(
   await new Promise<void>((resolve, reject) => {
     const ffmpeg = spawn(ffmpegPath, args)
     const stderrChunks: Buffer[] = []
+    const parseProgressChunk = createFfmpegProgressParser(track, onProgress)
     let isSettled = false
 
     const cleanup = () => {
@@ -970,6 +1153,7 @@ async function convertTrackWithFfmpeg(
       if (stderrChunks.length < 16) {
         stderrChunks.push(chunk)
       }
+      parseProgressChunk(chunk)
     })
 
     ffmpeg.on('error', (error) => {
@@ -977,6 +1161,12 @@ async function convertTrackWithFfmpeg(
     })
     ffmpeg.on('close', (code) => {
       if (code === 0) {
+        onProgress?.({
+          progress: 1,
+          processedSeconds: getTrackConversionDuration(track),
+          etaSeconds: 0,
+          speed: undefined
+        })
         settle(resolve)
         return
       }
@@ -1027,7 +1217,8 @@ async function createConversionQueueItems(
       fileName: track.fileName,
       format,
       outputPath: await createUniqueConversionOutputPath(outputDir, track, preset.extension, namingTemplate, index, format, usedPaths),
-      status: 'pending'
+      status: 'pending',
+      progress: 0
     })
   }
 
@@ -1062,9 +1253,10 @@ async function startConversionBatchInDirectory(
       failed: 0,
       currentIndex: -1,
       items,
+      progress: 0,
       startedAt: Date.now()
     }
-    broadcastConversionQueueSnapshot()
+    broadcastConversionQueueProgress(true)
 
     void runConversionBatch(format, normalizedEncoderPresetId).catch(handleConversionBatchCrash)
     return cloneConversionQueueSnapshot(conversionQueueSnapshot)
@@ -1087,7 +1279,7 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
       conversionCancelRequested = false
       conversionBatchAbortController = null
       await archiveConversionQueueSnapshotSafely(conversionQueueSnapshot)
-      broadcastConversionQueueSnapshot()
+      broadcastConversionQueueProgress(true)
       return
     }
 
@@ -1097,19 +1289,34 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
     conversionQueueSnapshot.items[index] = {
       ...item,
       status: 'running',
+      progress: 0,
+      processedSeconds: 0,
+      etaSeconds: undefined,
+      speed: undefined,
+      bitrate: undefined,
       error: undefined
     }
     conversionQueueSnapshot = {
       ...conversionQueueSnapshot,
       currentIndex: index
     }
-    broadcastConversionQueueSnapshot()
+    broadcastConversionQueueProgress(true)
 
     try {
-      await convertTrackWithFfmpeg(track, format, item.outputPath, encoderPresetId, conversionBatchAbortController.signal)
+      await convertTrackWithFfmpeg(
+        track,
+        format,
+        item.outputPath,
+        encoderPresetId,
+        conversionBatchAbortController.signal,
+        (progress) => updateConversionQueueItemProgress(index, progress)
+      )
       conversionQueueSnapshot.items[index] = {
         ...conversionQueueSnapshot.items[index],
-        status: 'done'
+        status: 'done',
+        progress: 1,
+        etaSeconds: 0,
+        speed: undefined
       }
       conversionQueueSnapshot = {
         ...conversionQueueSnapshot,
@@ -1120,6 +1327,9 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
         conversionQueueSnapshot.items[index] = {
           ...conversionQueueSnapshot.items[index],
           status: 'canceled',
+          progress: 1,
+          etaSeconds: undefined,
+          speed: undefined,
           error: undefined
         }
         markRemainingConversionItemsCanceled(index + 1)
@@ -1133,13 +1343,16 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
         conversionCancelRequested = false
         conversionBatchAbortController = null
         await archiveConversionQueueSnapshotSafely(conversionQueueSnapshot)
-        broadcastConversionQueueSnapshot()
+        broadcastConversionQueueProgress(true)
         return
       }
 
       conversionQueueSnapshot.items[index] = {
         ...conversionQueueSnapshot.items[index],
         status: 'failed',
+        progress: 1,
+        etaSeconds: undefined,
+        speed: undefined,
         error: error instanceof Error ? error.message : 'Conversion failed'
       }
       conversionQueueSnapshot = {
@@ -1150,7 +1363,7 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
       conversionBatchAbortController = null
     }
 
-    broadcastConversionQueueSnapshot()
+    broadcastConversionQueueProgress(true)
   }
 
   conversionQueueSnapshot = {
@@ -1162,7 +1375,7 @@ async function runConversionBatch(format: ConversionFormat, encoderPresetId: Con
   conversionBatchTracks = []
   conversionCancelRequested = false
   await archiveConversionQueueSnapshotSafely(conversionQueueSnapshot)
-  broadcastConversionQueueSnapshot()
+  broadcastConversionQueueProgress(true)
 }
 
 async function handleConversionBatchCrash(error: unknown): Promise<void> {
@@ -1177,7 +1390,7 @@ async function handleConversionBatchCrash(error: unknown): Promise<void> {
   conversionCancelRequested = false
   conversionBatchAbortController = null
   await archiveConversionQueueSnapshotSafely(conversionQueueSnapshot)
-  broadcastConversionQueueSnapshot()
+  broadcastConversionQueueProgress(true)
 }
 
 function isAudioPath(filePath: string): boolean {
@@ -2076,6 +2289,15 @@ function normalizeClassicLayoutPreset(value: unknown): ClassicLayoutPreset | nul
 
   const createdAt = Number(value.createdAt)
   const updatedAt = Number(value.updatedAt)
+  const displayWorkArea = isRecord(value.display) ? normalizeClassicWindowBounds(value.display.workArea) : null
+  const display = isRecord(value.display)
+    ? {
+        id: Number.isFinite(Number(value.display.id)) ? Number(value.display.id) : undefined,
+        label: typeof value.display.label === 'string' ? value.display.label : undefined,
+        scaleFactor: Number.isFinite(Number(value.display.scaleFactor)) ? Number(value.display.scaleFactor) : undefined,
+        workArea: displayWorkArea ?? undefined
+      }
+    : undefined
 
   return {
     id: value.id,
@@ -2083,6 +2305,7 @@ function normalizeClassicLayoutPreset(value: unknown): ClassicLayoutPreset | nul
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
     updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
     skinId: isSkinId(value.skinId) ? value.skinId : 'myth-purple',
+    display,
     bounds
   }
 }
@@ -2297,16 +2520,41 @@ function captureClassicLayoutBounds(): Record<ClassicWindowRole, ClassicWindowBo
   return bounds
 }
 
+function captureClassicLayoutDisplay(bounds: Record<ClassicWindowRole, ClassicWindowBounds>) {
+  const mainBounds = bounds.main
+  const display = screen.getDisplayMatching({
+    x: mainBounds.x,
+    y: mainBounds.y,
+    width: mainBounds.width,
+    height: mainBounds.height
+  })
+
+  return {
+    id: display.id,
+    label: display.label || `Display ${display.id}`,
+    scaleFactor: display.scaleFactor,
+    workArea: {
+      x: display.workArea.x,
+      y: display.workArea.y,
+      width: display.workArea.width,
+      height: display.workArea.height,
+      isMaximized: false
+    }
+  }
+}
+
 async function saveCurrentLayoutPreset(name: unknown): Promise<ClassicLayoutPreset> {
   const presets = loadLayoutPresetsSync()
   const now = Date.now()
+  const bounds = captureClassicLayoutBounds()
   const preset: ClassicLayoutPreset = {
     id: createLayoutPresetId(),
     name: sanitizeLayoutPresetName(name, `布局 ${presets.length + 1}`),
     createdAt: now,
     updatedAt: now,
     skinId: getActiveSkinId(),
-    bounds: captureClassicLayoutBounds()
+    display: captureClassicLayoutDisplay(bounds),
+    bounds
   }
 
   await saveLayoutPresets([preset, ...presets].slice(0, MAX_LAYOUT_PRESETS))
@@ -2346,11 +2594,13 @@ async function overwriteLayoutPreset(presetId: unknown): Promise<ClassicLayoutPr
     return null
   }
 
+  const bounds = captureClassicLayoutBounds()
   const overwritten: ClassicLayoutPreset = {
     ...target,
     updatedAt: Date.now(),
     skinId: getActiveSkinId(),
-    bounds: captureClassicLayoutBounds()
+    display: captureClassicLayoutDisplay(bounds),
+    bounds
   }
 
   await saveLayoutPresets([overwritten, ...presets.filter((preset) => preset.id !== presetId)])
@@ -3589,6 +3839,7 @@ function isPersistedState(value: unknown): value is QianAppState {
   const candidate = value as QianAppState
   return (
     Array.isArray(candidate.tracks) &&
+    (candidate.schemaVersion === undefined || typeof candidate.schemaVersion === 'number') &&
     (typeof candidate.activeTrackId === 'string' || candidate.activeTrackId === null) &&
     typeof candidate.skin === 'string' &&
     typeof candidate.volume === 'number' &&
@@ -4274,7 +4525,7 @@ app.whenReady().then(() => {
       status: 'canceling'
     }
     conversionBatchAbortController?.abort()
-    broadcastConversionQueueSnapshot()
+    broadcastConversionQueueProgress(true)
     return cloneConversionQueueSnapshot(conversionQueueSnapshot)
   })
 
